@@ -1,6 +1,6 @@
 package ecocash
 
 const (
-	chargedStatus = "Charged"
+	chargedStatus   = "Charged"
 	transactionType = "MER"
 )

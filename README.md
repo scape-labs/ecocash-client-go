@@ -32,8 +32,11 @@ go get github.com/scape-labs/ecocash-client-go
 package main
 
 import (
+    "context"
     "fmt"
     "log"
+    "time"
+
     "github.com/scape-labs/ecocash-client-go"
 )
 
@@ -52,6 +55,8 @@ func main() {
         Location:            "Harare",
         CountryCode:         "ZW",
         NotifyURL:           "https://your-domain.com/webhook",
+        Timeout:             15 * time.Second,
+        RetryCount:          2,
         TraceRequests:       true,
         DisableHttpWarnings: false,
     }
@@ -63,12 +68,15 @@ func main() {
     chargeReq := ecocash.ChargeSubscriberRequest{
         ReferenceCode: "REF-123456",
         PhoneNumber:   "263712345678",
-        Amount:        10.50,
+        AmountMinor:   1050,
         Currency:      "USD",
         Description:   "Payment for goods",
     }
 
-    response, err := client.Charge(chargeReq)
+    ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+    defer cancel()
+
+    response, err := client.ChargeWithContext(ctx, chargeReq)
     if err != nil {
         log.Fatalf("Payment failed: %v", err)
     }
@@ -97,6 +105,14 @@ The `ClientConfig` struct requires the following fields:
 | `NotifyURL` | string | Webhook URL for notifications |
 | `TraceRequests` | bool | Enable HTTP request debugging |
 | `DisableHttpWarnings` | bool | Disable HTTP client warnings |
+| `HTTPClient` | `*http.Client` | Optional custom HTTP client |
+| `Timeout` | `time.Duration` | Optional request timeout |
+| `RetryCount` | int | Optional retry count |
+| `RetryWaitTime` | `time.Duration` | Optional minimum retry wait |
+| `RetryMaxWaitTime` | `time.Duration` | Optional maximum retry wait |
+| `ChargePath` | string | Optional charge endpoint override |
+| `RefundPath` | string | Optional refund endpoint override |
+| `QueryTransactionPath` | string | Optional query path template with `{phone}` and `{reference}` |
 
 ## API Methods
 
@@ -108,13 +124,16 @@ Process a payment from a customer's EcoCash account.
 chargeReq := ecocash.ChargeSubscriberRequest{
     ReferenceCode: "UNIQUE-REF-123",
     PhoneNumber:   "263712345678",
-    Amount:        25.00,
+    AmountMinor:   2500,
     Currency:      "USD", // or "ZWG"
     Description:   "Product purchase",
+    NotifyURL:     "https://merchant.example/webhook", // optional per-payment override
 }
 
-response, err := client.Charge(chargeReq)
+response, err := client.ChargeWithContext(ctx, chargeReq)
 ```
+
+`AmountMinor` is preferred for production use. The older `Amount` field is still accepted for compatibility.
 
 ### Process a Refund
 
@@ -124,13 +143,13 @@ Refund a previous transaction.
 refundReq := ecocash.SimpleRefund{
     ReferenceCode:            "REFUND-REF-123",
     PhoneNumber:              "263712345678",
-    Amount:                   25.00,
+    AmountMinor:              2500,
     Currency:                 "USD",
     OriginalEcocashReference: "ORIGINAL-TRANSACTION-REF",
     Description:              "Customer refund",
 }
 
-response, err := client.Refund(refundReq)
+response, err := client.RefundWithContext(ctx, refundReq)
 ```
 
 ### Query Transaction Status
@@ -138,7 +157,7 @@ response, err := client.Refund(refundReq)
 Check the status of a transaction.
 
 ```go
-response, err := client.QueryTransaction("263712345678", "REFERENCE-CODE")
+response, err := client.QueryTransactionWithContext(ctx, "263712345678", "REFERENCE-CODE")
 ```
 
 ## Response Structure
@@ -154,7 +173,20 @@ type TransactionResponse struct {
     TransactionOperationStatus string        `json:"transactionOperationStatus"`
     ResponseCode               string        `json:"responseCode"`
     EcocashReference           string        `json:"ecocashReference"`
-    PaymentAmount              paymentAmount `json:"paymentAmount"`
+    PaymentAmount              PaymentAmount `json:"paymentAmount"`
+}
+```
+
+Use the status helpers to classify provider outcomes:
+
+```go
+switch response.OperationStatus() {
+case ecocash.StatusSuccess:
+    // Completed or charged
+case ecocash.StatusPending:
+    // Accepted but waiting for subscriber validation/status enquiry
+case ecocash.StatusFailed:
+    // Rejected by EcoCash
 }
 ```
 
@@ -166,17 +198,22 @@ The client returns errors for various scenarios:
 - Invalid API credentials
 - Malformed requests
 - API server errors
+- EcoCash provider-level failures
 
 Always check for errors when calling API methods:
 
 ```go
-response, err := client.Charge(chargeReq)
+response, err := client.ChargeWithContext(ctx, chargeReq)
 if err != nil {
-    // Handle error appropriately
-    log.Printf("Payment failed: %v", err)
+    var apiErr *ecocash.APIError
+    if errors.As(err, &apiErr) {
+        log.Printf("kind=%s http=%d code=%s", apiErr.Kind, apiErr.StatusCode, apiErr.ResponseCode)
+    }
     return
 }
 ```
+
+Validation errors are returned as `*ecocash.ValidationError` before any HTTP request is sent.
 
 ## Supported Currencies
 
@@ -185,9 +222,12 @@ if err != nil {
 
 ## Phone Number Format
 
-Phone numbers should be in international format without the `+` sign:
-- Correct: `263712345678`
-- Incorrect: `+263712345678` or `0712345678`
+The client normalizes common Zimbabwe phone formats:
+- `263712345678`
+- `+263712345678`
+- `0712345678`
+
+Requests sent to EcoCash use `263xxxxxxxxx`.
 
 ## Development
 
